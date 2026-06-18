@@ -19,6 +19,7 @@ Dio dio(DioRef ref) {
       headers: const {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
+        'bypass-tunnel-reminder': 'true',
       },
     ),
   );

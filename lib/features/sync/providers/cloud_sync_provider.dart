@@ -173,7 +173,7 @@ class CloudSync extends _$CloudSync {
       throw StateError('Webhook URL is empty — paste your webhook.site link.');
     }
 
-    await client.post<void>(
+    await client.post<dynamic>(
       webhookUrl,
       data: {
         'device_id': payload.deviceId,

@@ -126,10 +126,27 @@ class _StateIconState extends State<_StateIcon>
                     const AlwaysStoppedAnimation<Color>(AppColors.neonCyan),
               ),
             ),
-            Icon(
-              widget.syncProgress != null ? Icons.downloading : Icons.sync,
-              size: 40,
-              color: AppColors.neonCyan.withValues(alpha: 0.9),
+            Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  widget.syncProgress != null ? Icons.downloading : Icons.sync,
+                  size: 32,
+                  color: AppColors.neonCyan.withValues(alpha: 0.9),
+                ),
+                if (widget.syncProgress != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    '${(widget.syncProgress! * 100).toStringAsFixed(0)}%',
+                    style: const TextStyle(
+                      color: AppColors.neonCyan,
+                      fontSize: 14,
+                      fontWeight: FontWeight.bold,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ],
             ),
           ],
         ),

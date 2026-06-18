@@ -27,6 +27,7 @@ class BleService extends _$BleService {
   StreamSubscription<List<ScanResult>>? _scanSubscription;
   StreamSubscription<BluetoothConnectionState>? _connectionSubscription;
   StreamSubscription<List<int>>? _payloadSubscription;
+  Timer? _firstChunkTimer;
 
   final PayloadChunkAssembler _assembler = PayloadChunkAssembler();
   Completer<BleDownloadResult>? _downloadCompleter;
@@ -134,21 +135,29 @@ class BleService extends _$BleService {
   /// and sends the receipt ACK — the full blind-courier capture flow.
   Future<BleDownloadResult?> capturePayload(BluetoothDevice device) async {
     try {
+      print('DEBUG_BLE: capturePayload started for ${device.remoteId.str} (${device.platformName})');
       await stopScan();
       await _connect(device);
+      print('DEBUG_BLE: _connect completed');
       await _discoverGatt(device);
+      print('DEBUG_BLE: _discoverGatt completed');
       final result = await _downloadPayload(device);
+      print('DEBUG_BLE: _downloadPayload completed, byte count: ${result.rawBytes.length}');
       await _sendReceiptAck(device);
+      print('DEBUG_BLE: _sendReceiptAck completed');
       _setPhase(
         BleWorkflowPhase.completed,
         statusMessage:
             'Captured ${result.rawBytes.length} opaque bytes from ${device.remoteId.str}.',
       );
       return result;
-    } catch (e) {
+    } catch (e, stack) {
+      print('DEBUG_BLE: capturePayload failed! Error: $e');
+      print('DEBUG_BLE: StackTrace: $stack');
       _setError('Capture failed: $e');
       return null;
     } finally {
+      print('DEBUG_BLE: capturePayload finally block — triggering disconnect');
       await _disconnect(device);
     }
   }
@@ -216,23 +225,35 @@ class BleService extends _$BleService {
       statusMessage: 'Connecting to ${device.platformName}…',
     );
 
+    print('DEBUG_BLE: _connect initiating device.connect for ${device.remoteId.str}');
     await device.connect(
       timeout: const Duration(seconds: 15),
       autoConnect: false,
     );
+    print('DEBUG_BLE: device.connect resolved');
+
+    final currentConnectionState = await device.connectionState.first;
+    print('DEBUG_BLE: connectionState verified as: $currentConnectionState');
+    if (currentConnectionState != BluetoothConnectionState.connected) {
+      throw StateError('Failed to establish Bluetooth connection to ${device.platformName}.');
+    }
 
     // Negotiate a larger ATT MTU to reduce chunk count for ~32 KB payloads.
     if (Platform.isAndroid) {
       try {
-        await device.requestMtu(BleConstants.requestedMtu);
-      } catch (_) {
+        print('DEBUG_BLE: Requesting MTU size ${BleConstants.requestedMtu}');
+        final mtu = await device.requestMtu(BleConstants.requestedMtu);
+        print('DEBUG_BLE: MTU negotiation resolved to size: $mtu');
+      } catch (e) {
         // MTU negotiation is best-effort; default MTU still works.
-        debugPrint('MTU negotiation failed — continuing with default MTU.');
+        print('DEBUG_BLE: MTU negotiation failed ($e) — continuing with default MTU.');
       }
     }
 
     _connectionSubscription = device.connectionState.listen((connectionState) {
+      print('DEBUG_BLE: connectionState broadcast event: $connectionState');
       if (connectionState == BluetoothConnectionState.disconnected) {
+        print('DEBUG_BLE: Disconnection broadcast detected during active capture');
         _downloadCompleter?.completeError(
           StateError('Device disconnected during transfer.'),
         );
@@ -296,13 +317,13 @@ class BleService extends _$BleService {
       device,
       BleConstants.payloadCharacteristicUuid,
     );
+    print('DEBUG_BLE: Found payload characteristic: ${characteristic.uuid}');
 
-    // Ensure notifications are enabled before the firmware starts streaming.
-    await characteristic.setNotifyValue(true);
-
+    print('DEBUG_BLE: Listening to characteristic.onValueReceived');
     _payloadSubscription = characteristic.onValueReceived.listen(
       _onPayloadChunk,
       onError: (Object error) {
+        print('DEBUG_BLE: onValueReceived error: $error');
         if (!(_downloadCompleter?.isCompleted ?? true)) {
           _downloadCompleter!.completeError(error);
         }
@@ -310,26 +331,67 @@ class BleService extends _$BleService {
       cancelOnError: true,
     );
 
+    // Ensure notifications are enabled before the firmware starts streaming.
+    print('DEBUG_BLE: Enabling characteristic notifications');
+    final notifySuccess = await characteristic.setNotifyValue(true);
+    print('DEBUG_BLE: Characteristic notifications enabled, success = $notifySuccess');
+
+    // Give the Android/iOS BLE stack 500ms to register CCCD notifications before starting the stream
+    print('DEBUG_BLE: Waiting 500ms for notify CCCD to settle');
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+
     // Optional: tell firmware to begin streaming (if your ESP32 expects a trigger).
+    print('DEBUG_BLE: Sending start transfer write trigger');
     await _signalTransferStart(device);
+    print('DEBUG_BLE: Start transfer trigger written');
 
-    // Wait for the assembler to reach the declared total length or time out.
-    final result = await _downloadCompleter!.future.timeout(
-      BleConstants.downloadTimeout,
-      onTimeout: () => throw TimeoutException(
-        'Payload download timed out after '
-        '${BleConstants.downloadTimeout.inSeconds}s.',
-      ),
-    );
+    // Timeout if no chunks are received within 5 seconds of requesting transfer
+    print('DEBUG_BLE: Starting 5-second first chunk timer');
+    _firstChunkTimer = Timer(const Duration(seconds: 5), () {
+      print('DEBUG_BLE: First-chunk 5s timer expired! accumulatedBytes = ${_assembler.accumulatedBytes}');
+      if (!(_downloadCompleter?.isCompleted ?? true) && _assembler.accumulatedBytes == 0) {
+        print('DEBUG_BLE: Timing out capture due to no data received');
+        _downloadCompleter?.completeError(
+          TimeoutException(
+            'No data received. Ensure a payload is buffered on the ESP32 (press EN/RST).',
+          ),
+        );
+      }
+    });
 
-    await characteristic.setNotifyValue(false);
-    return result;
+    try {
+      print('DEBUG_BLE: Waiting for download completion future...');
+      // Wait for the assembler to reach the declared total length or time out.
+      final result = await _downloadCompleter!.future.timeout(
+        BleConstants.downloadTimeout,
+        onTimeout: () => throw TimeoutException(
+          'Payload download timed out after '
+          '${BleConstants.downloadTimeout.inSeconds}s.',
+        ),
+      );
+
+      print('DEBUG_BLE: Download completed. Disabling notifications');
+      await characteristic.setNotifyValue(false);
+      return result;
+    } finally {
+      print('DEBUG_BLE: _downloadPayload finally block — cancelling timer');
+      _firstChunkTimer?.cancel();
+      _firstChunkTimer = null;
+    }
   }
 
   /// Called for every MTU-sized NOTIFY chunk from the ESP32.
   void _onPayloadChunk(List<int> chunk) {
+    print('DEBUG_BLE: _onPayloadChunk triggered! Chunk length: ${chunk.length}');
     try {
+      if (_assembler.accumulatedBytes == 0) {
+        print('DEBUG_BLE: First chunk received! Cancelling first-chunk timer.');
+        _firstChunkTimer?.cancel();
+        _firstChunkTimer = null;
+      }
+      
       _assembler.addChunk(chunk);
+      print('DEBUG_BLE: Chunk appended. Current accumulated: ${_assembler.accumulatedBytes} / ${_assembler.expectedTotalBytes}');
 
       state = state.copyWith(
         downloadedBytes: _assembler.accumulatedBytes,
@@ -337,8 +399,10 @@ class BleService extends _$BleService {
       );
 
       if (_assembler.isComplete) {
+        print('DEBUG_BLE: Opaque payload assembly complete!');
         final payload = _assembler.buildPayload();
         if (payload == null) {
+          print('DEBUG_BLE: Error: Assembler reported complete but payload is null!');
           _downloadCompleter?.completeError(
             StateError('Assembler reported complete but payload is null.'),
           );
@@ -356,6 +420,7 @@ class BleService extends _$BleService {
         );
       }
     } catch (e) {
+      print('DEBUG_BLE: Exception inside _onPayloadChunk: $e');
       _downloadCompleter?.completeError(e);
     }
   }
